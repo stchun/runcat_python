@@ -268,6 +268,7 @@ def animation_interval(load_pct):
 
 SCREEN_OFF_ANIMATION_INTERVAL = 5.0
 SCREEN_OFF_STATS_INTERVAL = 15.0
+CHARGER_REFRESH_INTERVAL = 15.0
 
 
 def get_gpu_stats():
@@ -324,15 +325,21 @@ def get_battery_stats():
     bat = psutil.sensors_battery()
     if bat is None: return None
     plugged, secs = bat.power_plugged, bat.secsleft
+    now = time.time()
     if not plugged:
         watts = 0
-        _charger_cache = (False, 0)
+        _charger_cache = (False, 0, now)
     else:
-        if _charger_cache is not None and _charger_cache[0] is True and _charger_cache[1] > 0:
-            watts = _charger_cache[1]
-        else:
+        if (
+            _charger_cache is None
+            or not _charger_cache[0]
+            or _charger_cache[1] == 0
+            or (now - _charger_cache[2] >= CHARGER_REFRESH_INTERVAL)
+        ):
             watts = _get_charger_watts()
-            _charger_cache = (True, watts)
+            _charger_cache = (True, watts, now)
+        else:
+            watts = _charger_cache[1]
     if plugged: remain = f"충전 중: {watts}W" if watts > 0 else "충전 중"
     elif secs == psutil.POWER_TIME_UNLIMITED or secs < 0: remain = "--"
     else:
