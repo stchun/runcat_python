@@ -24,6 +24,8 @@ from AppKit import (
 )
 from Foundation import NSRunLoop, NSRunLoopCommonModes, NSTimer
 
+from llamacpp_monitor import LlamaCppMonitor
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FRAMES_DIR = os.path.join(BASE_DIR, "frames")
 FRAME_PATHS = [os.path.abspath(os.path.join(FRAMES_DIR, f"frame_{i}.png")) for i in range(5)]
@@ -610,6 +612,7 @@ class MonitorApp(rumps.App):
         self._lock = threading.Lock()
         self._tracker, self._graph = OllamaProcessTracker(), HistoryGraph()
         self._top_tracker = TopProcessTracker()
+        self._llamacpp, self._llamacpp_info, self._llamacpp_proc = LlamaCppMonitor(), None, None
         self._menu_open = False
         self._menu_just_opened = False
         self._wake = threading.Event()
@@ -640,6 +643,9 @@ class MonitorApp(rumps.App):
         self._item_net, self._item_net_sub = rumps.MenuItem(""), rumps.MenuItem("")
         self._item_ol_model, self._item_ol_vram, self._item_ol_cpu = rumps.MenuItem(""), rumps.MenuItem(""), rumps.MenuItem("")
         self._item_ol_arch, self._item_ol_gpu = rumps.MenuItem(""), rumps.MenuItem("")
+        # 모델, VRAM, 아키텍처, GPU, CPU 순서
+        self._items_ol = [self._item_ol_model, self._item_ol_vram, self._item_ol_arch, self._item_ol_gpu, self._item_ol_cpu]
+        self._items_lc = [rumps.MenuItem("") for _ in range(5)]
         self._item_top_cpu_hdr, self._item_top_mem_hdr = rumps.MenuItem(""), rumps.MenuItem("")
         self._items_top_cpu = [rumps.MenuItem("") for _ in range(3)]
         self._items_top_mem = [rumps.MenuItem("") for _ in range(3)]
@@ -652,7 +658,8 @@ class MonitorApp(rumps.App):
             self._item_top_mem_hdr, *self._items_top_mem, rumps.separator,
             self._item_disk, self._item_disk_sub, rumps.separator,
             self._item_bat, self._item_bat_sub, rumps.separator, self._item_net, self._item_net_sub, rumps.separator,
-            self._item_ol_model, self._item_ol_vram, self._item_ol_arch, self._item_ol_gpu, self._item_ol_cpu, rumps.separator,
+            *self._items_ol, rumps.separator,
+            *self._items_lc, rumps.separator,
             rumps.MenuItem("Quit", callback=self.quit_app),
         ]
 
@@ -829,13 +836,14 @@ class MonitorApp(rumps.App):
                         net = get_network_stats()
 
                         bat, ol_api, thermal, fan, top = None, None, None, None, None
-                        ol_details = None
+                        ol_details, lc_info = None, None
                         ollama_freq = 3 if plugged else 6
                         _ollama_checked = False
 
                         if just_opened or need_top_collect or (counter % ollama_freq == 0):
                             bat = get_battery_stats()
                             ol_api = get_ollama_api_info()
+                            lc_info = self._llamacpp.poll(force=just_opened)
                             thermal = get_thermal_stats()
                             fan = get_fan_stats()
                             self._top_tracker.update()
@@ -871,6 +879,8 @@ class MonitorApp(rumps.App):
                             ol_proc = None
                             ol_proc_checked = True
 
+                        lc_proc = self._llamacpp.proc_stats(reset=just_opened)
+
                         disk = None
                         if just_opened or (counter % 60 == 0):
                             disk = get_disk_stats()
@@ -882,6 +892,8 @@ class MonitorApp(rumps.App):
                             if _ollama_checked:
                                 self._ollama_api = ol_api
                                 self._ol_details = ol_details
+                                self._llamacpp_info = lc_info
+                            self._llamacpp_proc = lc_proc
                             if top is not None: self._top = top
                             if thermal is not None: self._thermal = thermal
                             if fan is not None: self._fan = fan
@@ -905,6 +917,7 @@ class MonitorApp(rumps.App):
         with self._lock:
             cpu, mem, gpu, disk, bat, net, ol_proc, ol_api, thermal, fan = self._cpu, self._mem, self._gpu, self._disk, self._bat, self._net, self._ollama_proc, self._ollama_api, self._thermal, self._fan
             top, ol_details = self._top, self._ol_details
+            lc_info, lc_proc = self._llamacpp_info, self._llamacpp_proc
         LBL = 9
         cpu_t, gpu_t = thermal.get("cpu_temp", 0.0), thermal.get("gpu_temp", 0.0)
         cpu_t_str = f"  {cpu_t:.0f}°C" if cpu_t > 0 else ""
@@ -983,38 +996,50 @@ class MonitorApp(rumps.App):
         else: set_title(self._item_bat, f"{'Battery':<{LBL}}N/A", bold=True, mono=True)
         def fmt_kb(kb): return f"{kb/1024:.1f} MB/s" if kb >= 1024 else f"{kb:.0f} KB/s"
         set_title(self._item_net, f"{'Network':<{LBL}}↑ {fmt_kb(net['up_kb'])}  ↓ {fmt_kb(net['down_kb'])}{' ('+net['iface']+')' if net['iface'] else ''}", bold=True, mono=True)
-        if ol_api:
-            offload = ol_api.get('offload_pct', 0.0)
-            set_title(self._item_ol_model, f"Ollama  {ol_api['name']}  (ctx {ol_api['context']:,})", bold=True)
-            set_title_segments(self._item_ol_vram, [
-                (f"  VRAM {ol_api['vram_gb']:.1f} GB  /  Model {ol_api['size_gb']:.1f} GB   ", None),
-                (f"(GPU {offload:.0f}%)", _threshold_color(100 - offload, warn=1, crit=50)),
-            ], font_size=11, mono=True)
-            self._item_ol_vram.show()
-            parts = []
-            if ol_details:
-                layers = ol_details.get('layers', 0)
-                for v in (ol_details.get('arch'), f"{layers} layers" if layers else "", ol_details.get('params'), ol_details.get('quant')):
-                    if v: parts.append(v)
-                if layers > 0 and ol_api['vram_gb'] > 0:
-                    parts.append(f"≈{ol_api['vram_gb'] / layers:.2f} GB/layer")
-            if parts:
-                set_title(self._item_ol_arch, "  " + " · ".join(parts), font_size=11, sub=True)
-                self._item_ol_arch.show()
-            else: self._item_ol_arch.hide()
-            set_title(self._item_ol_gpu, f"  GPU  Renderer {gpu.get('renderer', 0)}%  Tiler {gpu.get('tiler', 0)}%  (시스템 전체)", font_size=11, sub=True)
-            self._item_ol_gpu.show()
-        else:
-            set_title(self._item_ol_model, "Ollama: 로드된 모델 없음", sub=True)
-            self._item_ol_vram.hide()
-            self._item_ol_arch.hide()
-            self._item_ol_gpu.hide()
-            self._item_ol_cpu.hide()
-        if ol_api and ol_proc:
-            set_title(self._item_ol_cpu, f"  CPU {ol_proc['total_cpu']:.1f}%   MEM {ol_proc['mem_mb']:.0f} MB", font_size=11, sub=True)
-            self._item_ol_cpu.show()
-        elif ol_api:
-            self._item_ol_cpu.hide()
+        self._update_llm_section(self._items_ol, "Ollama", ol_api, ol_details, ol_proc, gpu)
+        lc_status = lc_info["status"] if lc_info else None
+        lc_empty = {"loading": "모델 로딩 중", "error": "서버 응답 없음"}.get(lc_status, "로드된 모델 없음")
+        if lc_status != "ok": lc_info = None
+        self._update_llm_section(
+            self._items_lc, "llama.cpp", lc_info, lc_info["details"] if lc_info else None, lc_proc, gpu,
+            empty=lc_empty, estimated=True,
+        )
+
+    def _update_llm_section(self, items, label, info, details, proc, gpu, empty="로드된 모델 없음", estimated=False):
+        """LLM 런타임 한 개의 메뉴 항목 갱신. estimated면 VRAM을 ≈로 표기하고 오프로드 색상 경고를 생략."""
+        item_model, item_vram, item_arch, item_gpu, item_cpu = items
+        if not info:
+            set_title(item_model, f"{label}: {empty}", sub=True)
+            for item in items[1:]: item.hide()
+            return
+        vram, offload = info["vram_gb"], info["offload_pct"]
+        approx = "≈" if estimated else ""
+        vram_str = f"{approx}{vram:.1f} GB" if vram is not None else "--"
+        offload_str = f"(GPU {approx}{offload:.0f}%)" if offload is not None else ""
+        offload_color = None if estimated else _threshold_color(100 - offload, warn=1, crit=50)
+        set_title(item_model, f"{label}  {info['name']}  (ctx {info['context']:,})", bold=True)
+        set_title_segments(item_vram, [
+            (f"  VRAM {vram_str}  /  Model {info['size_gb']:.1f} GB   ", None),
+            (offload_str, offload_color),
+        ], font_size=11, mono=True)
+        item_vram.show()
+        parts = []
+        if details:
+            layers = details.get('layers', 0)
+            for v in (details.get('arch'), f"{layers} layers" if layers else "", details.get('params'), details.get('quant')):
+                if v: parts.append(v)
+            if layers > 0 and vram:
+                parts.append(f"≈{vram / layers:.2f} GB/layer")
+        if parts:
+            set_title(item_arch, "  " + " · ".join(parts), font_size=11, sub=True)
+            item_arch.show()
+        else: item_arch.hide()
+        set_title(item_gpu, f"  GPU  Renderer {gpu.get('renderer', 0)}%  Tiler {gpu.get('tiler', 0)}%  (시스템 전체)", font_size=11, sub=True)
+        item_gpu.show()
+        if proc:
+            set_title(item_cpu, f"  CPU {proc['total_cpu']:.1f}%   MEM {proc['mem_mb']:.0f} MB", font_size=11, sub=True)
+            item_cpu.show()
+        else: item_cpu.hide()
 
     def quit_app(self, _):
         _smc_close()
