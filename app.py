@@ -36,7 +36,7 @@ HISTORY_LEN = 60
 GRAPH_W, GRAPH_H = 260, 52
 CPU_COLOR = (59, 153, 252)   # 파랑
 GPU_COLOR = (50, 215, 115)   # 초록
-BG_COLOR  = (0, 0, 0, 15)    # 거의 투명
+GRAPH_BG  = (128, 128, 128, 40)  # 라이트/다크 메뉴 모두에서 보이는 회색 반투명
 
 try: _GRAPH_FONT = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 20)
 except Exception: _GRAPH_FONT = ImageFont.load_default()
@@ -512,7 +512,7 @@ class HistoryGraph:
         gw, gh = w - pad * 2, h - pad * 2 - 20
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
-        d.rounded_rectangle([pad, pad + 20, w - pad, h - pad], radius=6, fill=(0, 0, 0, 18))
+        d.rounded_rectangle([pad, pad + 20, w - pad, h - pad], radius=6, fill=GRAPH_BG)
         for pct in (25, 50, 75):
             y = h - pad - int(gh * pct / 100)
             d.line([(pad, y), (w - pad, y)], fill=(128, 128, 128, 50), width=1)
@@ -532,22 +532,36 @@ class HistoryGraph:
         return ns_img
 
 
-def _make_astr(title, bold=False, font_size=13, dark=True, mono=False):
+def _make_astr(title, bold=False, font_size=13, sub=False, mono=False):
     from AppKit import NSColor
     font = (NSFont.fontWithName_size_("Menlo-Bold" if bold else "Menlo-Regular", font_size) if mono else (NSFont.boldSystemFontOfSize_ if bold else NSFont.systemFontOfSize_)(font_size))
-    color = NSColor.colorWithRed_green_blue_alpha_(0.05, 0.05, 0.05, 1.0) if dark else NSColor.secondaryLabelColor()
+    color = NSColor.secondaryLabelColor() if sub else NSColor.labelColor()
     return NSAttributedString.alloc().initWithString_attributes_(title, {NSFontAttributeName: font, NSForegroundColorAttributeName: color})
 
 
 def set_title(item, title, bold=False, font_size=13, sub=False, mono=False):
-    item._menuitem.setAttributedTitle_(_make_astr(title, bold, font_size, not sub, mono))
+    item._menuitem.setAttributedTitle_(_make_astr(title, bold, font_size, sub, mono))
+
+
+def _make_critical_color():
+    """라이트/다크 모드에 따라 자동 전환되는 경고 빨강."""
+    from AppKit import NSColor, NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+    light = NSColor.colorWithRed_green_blue_alpha_(0.9, 0.1, 0.1, 1.0)
+    dark = NSColor.colorWithRed_green_blue_alpha_(1.0, 0.42, 0.4, 1.0)
+
+    def provider(appearance):
+        match = appearance.bestMatchFromAppearancesWithNames_([NSAppearanceNameAqua, NSAppearanceNameDarkAqua])
+        return dark if match == NSAppearanceNameDarkAqua else light
+    return NSColor.colorWithName_dynamicProvider_(None, provider)
+
+_CRITICAL_COLOR = _make_critical_color()
 
 
 def _threshold_color(val: float, warn: float, crit: float):
     """val이 crit 이상이면 빨강, warn 이상이면 주황, 미만이면 None(기본색)."""
     from AppKit import NSColor
     if val >= crit:
-        return NSColor.colorWithRed_green_blue_alpha_(0.9, 0.1, 0.1, 1.0)
+        return _CRITICAL_COLOR
     if val >= warn:
         return NSColor.colorWithRed_green_blue_alpha_(0.95, 0.5, 0.0, 1.0)
     return None
@@ -568,7 +582,7 @@ def set_title_segments(item, segments, bold=False, font_size=13, mono=False):
     for text, color in segments:
         if not text:
             continue
-        astr = _make_astr(text, bold, font_size, dark=True, mono=mono)
+        astr = _make_astr(text, bold, font_size, mono=mono)
         if color:
             mut = NSMutableAttributedString.alloc().initWithAttributedString_(astr)
             mut.addAttribute_value_range_(NSForegroundColorAttributeName, color, (0, len(text)))
@@ -662,6 +676,9 @@ class MonitorApp(rumps.App):
             *self._items_lc, rumps.separator,
             rumps.MenuItem("Quit", callback=self.quit_app),
         ]
+
+        # 클릭 동작이 없는 항목은 자동으로 비활성화되어 지정한 글자색 대신 흐린 회색으로 그려지므로 자동 비활성화를 끈다
+        self._item_cpu._menuitem.menu().setAutoenablesItems_(False)
 
         self._setup_menu_observers()
         self._setup_power_observers()
